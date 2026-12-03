@@ -5,7 +5,13 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 export type Account = { name?: string; email?: string }
 
 /** An account the plugin has seen signed in, with the windows it last showed and when (epoch ms). */
-export type Known = Account & { limits: Limit[]; seenAt: number }
+export type Known = Account & {
+  limits: Limit[]
+  /** When the usage was seen (epoch ms); 0 for a profile whose usage was never seen. */
+  seenAt: number
+  /** Under `claude-accounts`: the profile folder this account is signed in to. */
+  profile?: string
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -24,6 +30,8 @@ declare module 'claude-code' {
       awaiting: string
       /** Whether the accounts panel ("Switch account") is open. */
       panel: boolean
+      /** Under `claude-accounts`: the profiles folder and this session's profile; both '' otherwise. */
+      profiles: { home: string; current: string }
     }
   }
 }

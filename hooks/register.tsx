@@ -19,6 +19,7 @@ const account = atom({ plugin: 'usage-flag', key: 'account' } as const, null as 
 const known = atom({ plugin: 'usage-flag', key: 'known' } as const, [] as Known[])
 const awaiting = atom({ plugin: 'usage-flag', key: 'awaiting' } as const, '')
 const panel = atom({ plugin: 'usage-flag', key: 'panel' } as const, false)
+const profiles = atom({ plugin: 'usage-flag', key: 'profiles' } as const, { home: '', current: '' })
 
 /** Where the remembered accounts persist across sessions, in the plugin's own store. */
 const STORE_KEY = 'accounts'
@@ -123,6 +124,54 @@ async function remember($: EngineInterface, who: Account, windows: Limit[], cloc
   return list
 }
 
+/** Launched by `claude-accounts`: the folder of account profiles, and the one this session runs as. */
+type Profiles = { home: string; current: string }
+
+async function profileMode($: EngineInterface): Promise<Profiles | null> {
+  try {
+    const home = await $.env.get('CLAUDE_ACCOUNTS_HOME')
+    const current = await $.env.get('CLAUDE_ACCOUNT')
+    return home && current ? { home: home.replace(/[\\/]+$/, ''), current } : null
+  } catch {
+    return null
+  }
+}
+
+/** The file in each profile folder where this plugin leaves that account's last usage. */
+const USAGE_FILE = 'usage-flag.json'
+
+async function readJson($: EngineInterface, path: string): Promise<any> {
+  try { return JSON.parse(await $.fs.read(path)) } catch { return undefined }
+}
+
+/**
+ * Profile mode: leaves this account's usage in its own folder, and reads every other profile's: its login record for
+ * the name and email, the usage it last left. Each account keeps its own login, so switching needs no sign-in.
+ */
+async function profilesKnown($: EngineInterface, p: Profiles, who: Account | null, windows: Limit[], clock: number) {
+  const mine: Known = { ...(who ?? {}), limits: windows, seenAt: clock, profile: p.current }
+  if (windows.length) {
+    try { await $.fs.write(`${p.home}/${p.current}/${USAGE_FILE}`, JSON.stringify(mine)) } catch { /* shown, not kept */ }
+  }
+  let names: string[] = []
+  try {
+    names = (await $.fs.list(p.home)).filter(e => e.kind === 'dir' && e.name !== p.current).map(e => e.name).sort()
+  } catch { /* no folder: this account alone */ }
+  const others: Known[] = []
+  for (const name of names) {
+    const saved = (await readJson($, `${p.home}/${name}/${USAGE_FILE}`)) as Known | undefined
+    const login = (await readJson($, `${p.home}/${name}/.claude.json`))?.oauthAccount
+    others.push({
+      name: login?.displayName || login?.fullName || saved?.name || undefined,
+      email: login?.emailAddress || saved?.email || undefined,
+      limits: saved?.limits ?? [], seenAt: saved?.seenAt ?? 0, profile: name,
+    })
+  }
+  const list = [mine, ...others]
+  await update($, known, () => list)
+  return list
+}
+
 /**
  * Keeps the windows and the account, writes the status line, warns once per window past 90 %, and once per window
  * that runs out. `measured` is true when the figures come from an answer the engine just measured.
@@ -143,8 +192,12 @@ async function keep($: EngineInterface, list: readonly SessionRateLimit[], measu
   await update($, limits, () => windows)
   await update($, now, () => clock)
 
-  const all = who?.email && windows.length ? await remember($, who, windows, clock) : await read($, known)
-  const others = all.filter(k => k.email !== who?.email)
+  const p = await profileMode($)
+  await update($, profiles, () => p ?? { home: '', current: '' })
+  const all = p
+    ? await profilesKnown($, p, who, windows, clock)
+    : who?.email && windows.length ? await remember($, who, windows, clock) : await read($, known)
+  const others = p ? all.filter(k => k.profile !== p.current) : all.filter(k => k.email !== who?.email)
 
   const session = windows.find(w => w.kind === 'five_hour') ?? windows[0]
   $.ui.status(session ? `⚑ ${NAME[session.kind] ?? session.kind} ${Math.round(session.percentUsed)} %` +
@@ -165,7 +218,8 @@ async function keep($: EngineInterface, list: readonly SessionRateLimit[], measu
       const spare = others.find(k => hasRoom(k.limits, clock))
       const me = who ? label(who, all) : 'This account'
       await tell(`out:${id}`, spare
-        ? `${me} is out${until}. ${label(spare, all)} has room: press "Switch account" and sign in with it.`
+        ? `${me} is out${until}. ${label(spare, all)} has room: press "Switch account" and ` +
+          (spare.profile ? 'switch to it.' : 'sign in with it.')
         : `${me} is out${until}. Press "Switch account" to sign in with your other account.`)
     } else if (w.percentUsed >= 90) {
       await tell(id, `${NAME[w.kind] ?? w.kind}: ${Math.round(w.percentUsed)} % used` +
@@ -187,6 +241,28 @@ async function signIn($: EngineInterface, hint: string) {
   }
   $.ui.toast(hint)
   void $.command.run({ command: 'login' }).catch(() => undefined)
+}
+
+/**
+ * Profile mode: leaves the account to open next for `claude-accounts`, and ends this session with /exit, the way
+ * the person would type it. The launcher then opens that account's own last conversation, already signed in.
+ * Nothing of this conversation goes to the other account.
+ */
+async function switchTo($: EngineInterface, p: Profiles, to: Known, name: string) {
+  await update($, panel, () => false)
+  try {
+    await $.fs.write(`${p.home}/next`, to.profile ?? '')
+  } catch {
+    $.ui.toast(`Could not switch: exit and run "claude-accounts ${to.profile}"`)
+    return
+  }
+  const names = (await $.command.list()).map(c => c.name)
+  if (!names.includes('exit')) {
+    $.ui.toast(`Type /exit to switch to ${name}`)
+    return
+  }
+  $.ui.toast(`Switching to ${name}…`)
+  void $.command.run({ command: 'exit' }).catch(() => $.ui.toast(`Type /exit to switch to ${name}`))
 }
 
 export const register: Register = on => {
@@ -214,7 +290,9 @@ export const register: Register = on => {
     const pending = !windows.length
     const clock = (await read($, now)) || (await $.clock.now())
     const remembered = await read($, known)
-    const others = remembered.filter(k => k.email !== who?.email)
+    const prof = await read($, profiles)
+    const p: Profiles | null = prof.home && prof.current ? prof : null
+    const others = p ? remembered.filter(k => k.profile !== p.current) : remembered.filter(k => k.email !== who?.email)
     const all: Account[] = who ? [who, ...others] : others
     const open = await read($, panel)
     const { Box, Button, Text } = $.ui.resolve(e)
@@ -253,18 +331,27 @@ export const register: Register = on => {
               </Box>
             ) : null}
             {others.map((k, i) => (
-              <Box key={k.email}>
+              <Box key={k.profile ?? k.email}>
                 <Text>{'○ '}</Text>
                 <Text weight="bold">{`${label(k, all)}  `}</Text>
                 <Text>{`${k.email ?? ''}  `}</Text>
-                <Text>{`${usageOf(k.limits, clock)}  `}</Text>
-                <Text dimColor>{`· ${seen(k, clock)}   `}</Text>
-                <Button key={`use-${i}`} label="Sign in"
-                  onPress={() => signIn($, `Sign in as ${k.email ?? label(k, all)}`)} />
+                <Text>{`${usageOf(k.limits, clock) || 'no usage yet'}  `}</Text>
+                {k.seenAt ? <Text dimColor>{`· ${seen(k, clock)}   `}</Text> : null}
+                {p ? (
+                  // its own profile, signed in already: switch to it
+                  <Button key={`use-${i}`} label="Switch"
+                    onPress={() => switchTo($, p, k, label(k, all))} />
+                ) : (
+                  <Button key={`use-${i}`} label="Sign in"
+                    onPress={() => signIn($, `Sign in as ${k.email ?? label(k, all)}`)} />
+                )}
               </Box>
             ))}
             <Button key="add" label="+ Add account"
-              onPress={() => signIn($, 'Sign in with the account to add')} />
+              onPress={() => p
+                ? (update($, panel, () => false),
+                  $.ui.toast('To add an account, run in a terminal: claude-accounts add <name>'))
+                : signIn($, 'Sign in with the account to add')} />
           </Box>
         ) : (
           others.map(k => <Text key={k.email} dimColor>{otherLine(k, all, clock)}</Text>)

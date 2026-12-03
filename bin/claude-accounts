@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# claude-accounts: run Claude Code with one profile per account, each signed in once and kept signed in.
+#
+#   claude-accounts add <name>   make a profile and sign in to it (once)
+#   claude-accounts [<name>]     start as <name> (default: the last one used)
+#   claude-accounts list         the profiles and who is signed in to each
+#
+# Each profile is its own Claude Code config folder (CLAUDE_CONFIG_DIR): its own login, its own conversations,
+# nothing shared. "Switch" in the usage-flag panel leaves the profile to open in <home>/next and ends the session;
+# this script then opens that profile, continuing its own last conversation in this folder.
+set -u
+
+HOME_DIR="${CLAUDE_ACCOUNTS_HOME:-$HOME/.claude-accounts}"
+PLUGIN_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+mkdir -p "$HOME_DIR"
+
+say() { printf '%s\n' "$*" >&2; }
+die() { say "claude-accounts: $*"; exit 1; }
+valid() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]; }
+
+# Claude Code keeps a folder's conversations under projects/<the folder's path, each other character a dash>
+has_conversation() {
+  local key
+  key="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
+  compgen -G "$HOME_DIR/$1/projects/$key/*.jsonl" > /dev/null
+}
+
+# the email a profile is signed in with, from its login record
+email_of() {
+  sed -n 's/.*"emailAddress"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$HOME_DIR/$1/.claude.json" 2> /dev/null | head -n 1
+}
+
+run() {
+  local profile="$1"; shift
+  printf '%s\n' "$profile" > "$HOME_DIR/last"
+  CLAUDE_CONFIG_DIR="$HOME_DIR/$profile" CLAUDE_ACCOUNTS_HOME="$HOME_DIR" CLAUDE_ACCOUNT="$profile" \
+    "$CLAUDE_BIN" --plugin-dir "$PLUGIN_DIR" "$@"
+}
+
+case "${1:-}" in
+  -h|--help)
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  add)
+    name="${2:-}"
+    valid "$name" || die "usage: claude-accounts add <name>   (letters, digits, . _ -)"
+    [ -e "$HOME_DIR/$name" ] && die "'$name' exists already"
+    mkdir -p "$HOME_DIR/$name"
+    # start from your usual settings (theme, permissions); the login stays the profile's own
+    [ -f "$HOME/.claude/settings.json" ] && cp "$HOME/.claude/settings.json" "$HOME_DIR/$name/settings.json"
+    say "New profile '$name'. Sign in with the account for it (/login if not asked), then /exit."
+    run "$name"
+    who="$(email_of "$name")"
+    [ -n "$who" ] && say "'$name' is signed in as $who." || say "'$name' is not signed in yet: run claude-accounts $name and /login."
+    exit 0
+    ;;
+  list)
+    last="$(cat "$HOME_DIR/last" 2> /dev/null)"
+    found=0
+    for dir in "$HOME_DIR"/*/; do
+      [ -d "$dir" ] || continue
+      name="$(basename "$dir")"; found=1
+      mark=' '; [ "$name" = "$last" ] && mark='*'
+      printf '%s %-16s %s\n' "$mark" "$name" "$(email_of "$name")"
+    done
+    [ "$found" = 1 ] || say "No profiles yet: claude-accounts add <name>"
+    exit 0
+    ;;
+esac
+
+profile="${1:-$(cat "$HOME_DIR/last" 2> /dev/null)}"
+[ -n "$profile" ] || die "no profile yet: claude-accounts add <name>"
+valid "$profile" && [ -d "$HOME_DIR/$profile" ] || die "no profile '$profile' (claude-accounts list)"
+[ $# -gt 0 ] && shift
+rm -f "$HOME_DIR/next"
+
+args=("$@")
+while :; do
+  run "$profile" ${args[@]+"${args[@]}"}
+  [ -f "$HOME_DIR/next" ] || break                 # a plain /exit: done
+  next="$(cat "$HOME_DIR/next")"; rm -f "$HOME_DIR/next"
+  valid "$next" && [ -d "$HOME_DIR/$next" ] || die "cannot switch to '$next'"
+  profile="$next"
+  say "── switching to $profile $(email_of "$profile") ──"
+  args=()
+  has_conversation "$profile" && args=(--continue)   # that account's own last conversation here
+done

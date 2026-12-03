@@ -91,25 +91,28 @@ describe('3 · switch between accounts', () => {
     await ui.unmount()
   })
 
-  test('"Switch account" opens /login', async ($, on) => {
+  test('"Switch account" opens the accounts panel, where "+ Add account" opens /login', async ($, on) => {
     const { ran } = engine(on, { login: A, usage: windows(40, 20) })
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     const ui = await $.ui.mount({ plugin: 'usage-flag', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
 
     expect(await ui.find({ type: 'Button', key: 'switch' })).toBeDefined()
     await ui.press({ key: 'switch' })
+    expect(ran).toEqual([]) // the panel first, no login yet
+    await ui.press({ key: 'add' })
     expect(ran).toEqual(['login'])
     await ui.unmount()
   })
 
-  test('where /login is not offered, the button says how to switch', async ($, on) => {
+  test('where /login is not offered, the panel says how to switch', async ($, on) => {
     const { ran, toasts } = engine(on, { login: A, usage: windows(40, 20) }, { commands: [] })
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     const ui = await $.ui.mount({ plugin: 'usage-flag', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
 
     await ui.press({ key: 'switch' })
+    await ui.press({ key: 'add' })
     expect(ran).toEqual([])
-    expect(toasts).toContain('Run /login to sign in with your other account')
+    expect(toasts).toContain('Run /login: Sign in with the account to add')
     await ui.unmount()
   })
 

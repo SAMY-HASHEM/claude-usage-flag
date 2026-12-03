@@ -22,6 +22,8 @@ declare module 'claude-code' {
       known: Known[]
       /** The email of an account just signed in whose usage no answer has measured yet; '' when none. */
       awaiting: string
+      /** Whether the accounts panel ("Switch account") is open. */
+      panel: boolean
     }
   }
 }

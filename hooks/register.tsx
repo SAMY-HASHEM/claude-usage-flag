@@ -18,6 +18,7 @@ const warned = atom({ plugin: 'usage-flag', key: 'warned' } as const, [] as stri
 const account = atom({ plugin: 'usage-flag', key: 'account' } as const, null as Account | null)
 const known = atom({ plugin: 'usage-flag', key: 'known' } as const, [] as Known[])
 const awaiting = atom({ plugin: 'usage-flag', key: 'awaiting' } as const, '')
+const panel = atom({ plugin: 'usage-flag', key: 'panel' } as const, false)
 
 /** Where the remembered accounts persist across sessions, in the plugin's own store. */
 const STORE_KEY = 'accounts'
@@ -94,17 +95,19 @@ const asOf = (w: Limit, nowMs: number): Limit =>
 const hasRoom = (windows: Limit[], nowMs: number) =>
   windows.every(w => !BLOCKING.includes(w.kind) || asOf(w, nowMs).percentUsed < 100)
 
+/** "Session 12 % · Week 7 %", a window whose end has passed as "0 % (reset)". */
+function usageOf(limits: Limit[], nowMs: number): string {
+  return limits.filter(w => BLOCKING.includes(w.kind)).map(w => {
+    const reset = asOf(w, nowMs) !== w
+    return `${NAME[w.kind] ?? w.kind} ${reset ? '0 % (reset)' : `${Math.round(w.percentUsed)} %`}`
+  }).join(' · ')
+}
+
+const seen = (k: Known, nowMs: number) => `seen ${endsAt(new Date(k.seenAt).toISOString(), nowMs)}`
+
 /** "↔ Samy (second) · Session 12 % · Week 7 % · seen 20:40" */
 function otherLine(k: Known, all: readonly Account[], nowMs: number): string {
-  const windows = k.limits.filter(w => BLOCKING.includes(w.kind))
-  return [
-    `↔ ${label(k, all)}`,
-    ...windows.map(w => {
-      const reset = asOf(w, nowMs) !== w
-      return `${NAME[w.kind] ?? w.kind} ${reset ? '0 % (reset)' : `${Math.round(w.percentUsed)} %`}`
-    }),
-    `seen ${endsAt(new Date(k.seenAt).toISOString(), nowMs)}`,
-  ].join(' · ')
+  return [`↔ ${label(k, all)}`, usageOf(k.limits, nowMs), seen(k, nowMs)].filter(Boolean).join(' · ')
 }
 
 /** Remembers the account with the windows it shows now, in the store and for drawing. */
@@ -171,14 +174,19 @@ async function keep($: EngineInterface, list: readonly SessionRateLimit[], measu
   }
 }
 
-/** Opens /login, where the person signs in with the other account. */
-async function switchAccount($: EngineInterface) {
+/**
+ * Closes the panel and opens /login, where the person signs in (`hint` says with which account). The login is not
+ * waited for: signing in takes longer than a press may run, so the press returns at once and /login runs on.
+ */
+async function signIn($: EngineInterface, hint: string) {
+  await update($, panel, () => false)
   const names = (await $.command.list()).map(c => c.name)
   if (!names.includes('login')) {
-    $.ui.toast('Run /login to sign in with your other account')
+    $.ui.toast(`Run /login: ${hint}`)
     return
   }
-  await $.command.run({ command: 'login' })
+  $.ui.toast(hint)
+  void $.command.run({ command: 'login' }).catch(() => undefined)
 }
 
 export const register: Register = on => {
@@ -200,14 +208,15 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const windows = await read($, limits)
     const who = await read($, account)
-    const waiting = await read($, awaiting)
-    const switched = Boolean(waiting && waiting === who?.email)
-    // off a subscription, or before the first answer: nothing to show
-    if (!windows.length && !switched) return next(e)
+    // no account and no usage (an API key, a cloud provider): nothing to show
+    if (!windows.length && !who) return next(e)
+    // a signed-in account always shows, its usage once an answer has reported it
+    const pending = !windows.length
     const clock = (await read($, now)) || (await $.clock.now())
     const remembered = await read($, known)
     const others = remembered.filter(k => k.email !== who?.email)
     const all: Account[] = who ? [who, ...others] : others
+    const open = await read($, panel)
     const { Box, Button, Text } = $.ui.resolve(e)
     const worst = Math.max(0, ...windows.map(w => w.percentUsed))
 
@@ -216,7 +225,7 @@ export const register: Register = on => {
         <Box>
           <Text color={tone(worst)} weight="bold">⚑ </Text>
           {who ? <Text weight="bold">{`👤 ${label(who, all)}   `}</Text> : null}
-          {switched ? <Text dimColor>{'usage shows after the next answer   '}</Text> : null}
+          {pending ? <Text dimColor>{'usage shows after the next answer   '}</Text> : null}
           {windows.map(w => (
             <Text key={w.kind}>
               <Text color={tone(w.percentUsed)} weight="semibold" tabular>
@@ -228,11 +237,38 @@ export const register: Register = on => {
               </Text>
             </Text>
           ))}
-          <Button key="switch" label="Switch account" onPress={() => switchAccount($)} />
+          <Button key="switch" label={open ? 'Close' : 'Switch account'}
+            onPress={() => update($, panel, o => !o)} />
         </Box>
-        {others.map(k => (
-          <Text key={k.email} dimColor>{otherLine(k, all, clock)}</Text>
-        ))}
+        {open ? (
+          // the accounts panel: every account with its full email and its usage, then a line to add one
+          <Box flexDirection="column">
+            {who ? (
+              <Box key="current">
+                <Text color="success" weight="bold">{'● '}</Text>
+                <Text weight="bold">{`${label(who, all)}  `}</Text>
+                <Text>{`${who.email ?? ''}  `}</Text>
+                <Text>{pending ? 'usage shows after the next answer' : usageOf(windows, clock)}</Text>
+                <Text dimColor>{'  · signed in'}</Text>
+              </Box>
+            ) : null}
+            {others.map((k, i) => (
+              <Box key={k.email}>
+                <Text>{'○ '}</Text>
+                <Text weight="bold">{`${label(k, all)}  `}</Text>
+                <Text>{`${k.email ?? ''}  `}</Text>
+                <Text>{`${usageOf(k.limits, clock)}  `}</Text>
+                <Text dimColor>{`· ${seen(k, clock)}   `}</Text>
+                <Button key={`use-${i}`} label="Sign in"
+                  onPress={() => signIn($, `Sign in as ${k.email ?? label(k, all)}`)} />
+              </Box>
+            ))}
+            <Button key="add" label="+ Add account"
+              onPress={() => signIn($, 'Sign in with the account to add')} />
+          </Box>
+        ) : (
+          others.map(k => <Text key={k.email} dimColor>{otherLine(k, all, clock)}</Text>)
+        )}
       </Box>
     )
   })

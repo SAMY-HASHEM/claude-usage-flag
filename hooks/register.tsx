@@ -42,8 +42,18 @@ async function signedIn($: EngineInterface): Promise<Account | null> {
   }
 }
 
-/** "Samy · samy@example.com", or whichever of the two the login recorded. */
-const label = (a: Account) => [a.name, a.email].filter(Boolean).join(' · ')
+/** The part of an email before the @: "samy" for samy@example.com. */
+const short = (email?: string) => email?.split('@')[0] ?? ''
+
+/**
+ * The account's name alone ("Samy"), to keep the flag short. With no name, the start of the email. When another
+ * remembered account has the same name, the start of the email follows it: "Samy (work)".
+ */
+function label(a: Account, all: readonly Account[] = []): string {
+  if (!a.name) return short(a.email) || 'Account'
+  const twin = all.some(o => o.email !== a.email && o.name === a.name)
+  return twin && a.email ? `${a.name} (${short(a.email)})` : a.name
+}
 
 const NAME: Record<string, string> = { five_hour: 'Session', seven_day: 'Week', spend_limit: 'Spend' }
 const ORDER = ['five_hour', 'seven_day', 'spend_limit']
@@ -84,11 +94,11 @@ const asOf = (w: Limit, nowMs: number): Limit =>
 const hasRoom = (windows: Limit[], nowMs: number) =>
   windows.every(w => !BLOCKING.includes(w.kind) || asOf(w, nowMs).percentUsed < 100)
 
-/** "second@example.com · Session 12 % · Week 7 % · seen 20:40" */
-function otherLine(k: Known, nowMs: number): string {
+/** "↔ Samy (second) · Session 12 % · Week 7 % · seen 20:40" */
+function otherLine(k: Known, all: readonly Account[], nowMs: number): string {
   const windows = k.limits.filter(w => BLOCKING.includes(w.kind))
   return [
-    `↔ ${label(k)}`,
+    `↔ ${label(k, all)}`,
     ...windows.map(w => {
       const reset = asOf(w, nowMs) !== w
       return `${NAME[w.kind] ?? w.kind} ${reset ? '0 % (reset)' : `${Math.round(w.percentUsed)} %`}`
@@ -150,9 +160,9 @@ async function keep($: EngineInterface, list: readonly SessionRateLimit[], measu
     if (w.percentUsed >= 100 && BLOCKING.includes(w.kind)) {
       told.push(id) // out says more than the 90 % warning
       const spare = others.find(k => hasRoom(k.limits, clock))
-      const me = who ? label(who) : 'This account'
+      const me = who ? label(who, all) : 'This account'
       await tell(`out:${id}`, spare
-        ? `${me} is out${until}. ${label(spare)} has room: press "Switch account" and sign in with it.`
+        ? `${me} is out${until}. ${label(spare, all)} has room: press "Switch account" and sign in with it.`
         : `${me} is out${until}. Press "Switch account" to sign in with your other account.`)
     } else if (w.percentUsed >= 90) {
       await tell(id, `${NAME[w.kind] ?? w.kind}: ${Math.round(w.percentUsed)} % used` +
@@ -195,7 +205,9 @@ export const register: Register = on => {
     // off a subscription, or before the first answer: nothing to show
     if (!windows.length && !switched) return next(e)
     const clock = (await read($, now)) || (await $.clock.now())
-    const others = (await read($, known)).filter(k => k.email !== who?.email)
+    const remembered = await read($, known)
+    const others = remembered.filter(k => k.email !== who?.email)
+    const all: Account[] = who ? [who, ...others] : others
     const { Box, Button, Text } = $.ui.resolve(e)
     const worst = Math.max(0, ...windows.map(w => w.percentUsed))
 
@@ -203,7 +215,7 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Box>
           <Text color={tone(worst)} weight="bold">⚑ </Text>
-          {who ? <Text weight="bold">{`👤 ${label(who)}   `}</Text> : null}
+          {who ? <Text weight="bold">{`👤 ${label(who, all)}   `}</Text> : null}
           {switched ? <Text dimColor>{'usage shows after the next answer   '}</Text> : null}
           {windows.map(w => (
             <Text key={w.kind}>
@@ -219,7 +231,7 @@ export const register: Register = on => {
           <Button key="switch" label="Switch account" onPress={() => switchAccount($)} />
         </Box>
         {others.map(k => (
-          <Text key={k.email} dimColor>{otherLine(k, clock)}</Text>
+          <Text key={k.email} dimColor>{otherLine(k, all, clock)}</Text>
         ))}
       </Box>
     )

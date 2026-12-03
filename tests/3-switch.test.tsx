@@ -63,9 +63,9 @@ describe('3 · switch between accounts', () => {
     await $.session.measure(answer(world.usage))
     await ui.redraw()
 
-    expect((await ui.find({ type: 'Text', text: /^👤 / }))?.text).toBe('👤 Samy · second@example.com   ')
+    expect((await ui.find({ type: 'Text', text: /^👤 / }))?.text).toBe('👤 Samy (second)   ')
     expect(await ui.find({ type: 'Text', text: /^Session 12 %$/ })).toBeDefined()
-    expect(await other(ui)).toBe('↔ Samy · first@example.com · Session 40 % · Week 20 % · seen 20:10')
+    expect(await other(ui)).toBe('↔ Samy (first) · Session 40 % · Week 20 % · seen 20:10')
     await ui.unmount()
   })
 
@@ -75,7 +75,19 @@ describe('3 · switch between accounts', () => {
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     const ui = await $.ui.mount({ plugin: 'usage-flag', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
 
-    expect(await other(ui)).toBe('↔ Samy · second@example.com · Session 55 % · Week 30 % · seen 19:10')
+    expect(await other(ui)).toBe('↔ Samy (second) · Session 55 % · Week 30 % · seen 19:10')
+    await ui.unmount()
+  })
+
+  test('accounts with different names show the name alone, with no email', async ($, on) => {
+    const seen = { name: 'Work', email: 'second@example.com', limits: windows(55, 30), seenAt: NOW - 3_600_000 }
+    engine(on, { login: A, usage: windows(10, 5) }, { store: { accounts: [seen] } })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'usage-flag', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
+
+    expect((await ui.find({ type: 'Text', text: /^👤 / }))?.text).toBe('👤 Samy   ')
+    expect(await other(ui)).toBe('↔ Work · Session 55 % · Week 30 % · seen 19:10')
+    expect((await ui.findAll({ type: 'Text' })).some(t => t.text.includes('@'))).toBe(false)
     await ui.unmount()
   })
 
@@ -110,8 +122,8 @@ describe('3 · switch between accounts', () => {
     await clock.advance(30_000) // and read again by the 30 s refresh
 
     expect(toasts).toEqual([
-      'Samy · first@example.com is out until 21:30 (in 1 h 20 min). ' +
-        'Samy · second@example.com has room: press "Switch account" and sign in with it.',
+      'Samy (first) is out until 21:30 (in 1 h 20 min). ' +
+        'Samy (second) has room: press "Switch account" and sign in with it.',
     ])
   })
 
@@ -120,7 +132,7 @@ describe('3 · switch between accounts', () => {
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
     expect(toasts).toEqual([
-      'Samy · first@example.com is out until Mon 09:00 (in 5 d 12 h). ' +
+      'Samy is out until Mon 09:00 (in 5 d 12 h). ' +
         'Press "Switch account" to sign in with your other account.',
     ])
   })
@@ -134,8 +146,8 @@ describe('3 · switch between accounts', () => {
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     const ui = await $.ui.mount({ plugin: 'usage-flag', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
 
-    expect(await other(ui)).toBe('↔ Samy · second@example.com · Session 0 % (reset) · Week 40 % · seen 18:10')
-    expect(toasts[0]).toContain('Samy · second@example.com has room')
+    expect(await other(ui)).toBe('↔ Samy (second) · Session 0 % (reset) · Week 40 % · seen 18:10')
+    expect(toasts[0]).toContain('Samy (second) has room')
     await ui.unmount()
   })
 
@@ -148,10 +160,10 @@ describe('3 · switch between accounts', () => {
     world.login = B // signed in with the second account; no answer measured yet, usage() still answers the old figures
     await clock.advance(30_000)
     await ui.redraw()
-    expect((await ui.find({ type: 'Text', text: /^👤 / }))?.text).toBe('👤 Samy · second@example.com   ')
+    expect((await ui.find({ type: 'Text', text: /^👤 / }))?.text).toBe('👤 Samy (second)   ')
     expect(await ui.find({ type: 'Text', text: /^usage shows after the next answer/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Session 97 %$/ })).toBeUndefined()
-    expect(await other(ui)).toBe('↔ Samy · first@example.com · Session 97 % · Week 50 % · seen 20:10')
+    expect(await other(ui)).toBe('↔ Samy (first) · Session 97 % · Week 50 % · seen 20:10')
 
     // the first answer on the new account
     world.usage = windows(3, 1, '2026-11-17T23:55:00')

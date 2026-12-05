@@ -155,7 +155,10 @@ async function profilesKnown($: EngineInterface, p: Profiles, who: Account | nul
   }
   let names: string[] = []
   try {
-    names = (await $.fs.list(p.home)).filter(e => e.kind === 'dir' && e.name !== p.current).map(e => e.name).sort()
+    // every folder but this one and the launcher's own (.shared-projects, the conversations all profiles share)
+    names = (await $.fs.list(p.home))
+      .filter(e => e.kind === 'dir' && e.name !== p.current && !e.name.startsWith('.'))
+      .map(e => e.name).sort()
   } catch { /* no folder: this account alone */ }
   const others: Known[] = []
   for (const name of names) {
@@ -245,8 +248,8 @@ async function signIn($: EngineInterface, hint: string) {
 
 /**
  * Profile mode: leaves the account to open next for `claude-accounts`, and ends this session with /exit, the way
- * the person would type it. The launcher then opens that account's own last conversation, already signed in.
- * Nothing of this conversation goes to the other account.
+ * the person would type it. The launcher then opens that account, already signed in, continuing this same
+ * conversation: the profiles share their conversations folder.
  */
 async function switchTo($: EngineInterface, p: Profiles, to: Known, name: string) {
   await update($, panel, () => false)

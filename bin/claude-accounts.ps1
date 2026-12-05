@@ -1,4 +1,5 @@
-# claude-accounts for Windows PowerShell: the same as bin/claude-accounts (bash).
+# claude-accounts for Windows PowerShell: the same as bin/claude-accounts (bash). Each account its own login,
+# all sharing one conversations folder, so a switch continues the same conversation.
 #
 #   claude-accounts.ps1 add <name>   make a profile and sign in to it (once)
 #   claude-accounts.ps1 [<name>]     start as <name> (default: the last one used)
@@ -10,15 +11,31 @@ $PluginDir = Split-Path -Parent $PSScriptRoot
 $ClaudeBin = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { 'claude' }
 New-Item -ItemType Directory -Force $HomeDir | Out-Null
 
-function Test-Profile([string]$n) { $n -match '^[A-Za-z0-9._-]+$' }
+$Shared = Join-Path $HomeDir '.shared-projects'
+New-Item -ItemType Directory -Force $Shared | Out-Null
+
+function Test-Profile([string]$n) { $n -match '^[A-Za-z0-9_-][A-Za-z0-9._-]*$' }
+# Every profile's conversations folder is a junction to one shared folder, so a switch continues the conversation.
+# A profile that kept its own has them moved in first (conversation files are named by unique ids).
+function Join-SharedProjects([string]$n) {
+  $dir = Join-Path $HomeDir "$n\projects"
+  $item = Get-Item $dir -Force -ErrorAction SilentlyContinue
+  if ($item -and $item.LinkType) { return }
+  if ($item) {
+    Copy-Item (Join-Path $dir '*') $Shared -Recurse -Force
+    Remove-Item $dir -Recurse -Force
+  }
+  New-Item -ItemType Junction -Path $dir -Target $Shared | Out-Null
+}
 function Get-ProfileEmail([string]$n) {
   try { (Get-Content (Join-Path $HomeDir "$n\.claude.json") -Raw | ConvertFrom-Json).oauthAccount.emailAddress } catch { '' }
 }
 function Test-Conversation([string]$n) {
   $key = (Get-Location).Path -replace '[^A-Za-z0-9]', '-'
-  [bool](Get-ChildItem (Join-Path $HomeDir "$n\projects\$key\*.jsonl") -ErrorAction SilentlyContinue)
+  [bool](Get-ChildItem (Join-Path $Shared "$key\*.jsonl") -ErrorAction SilentlyContinue)
 }
 function Start-Profile([string]$n, [string[]]$extra) {
+  Join-SharedProjects $n
   Set-Content -Encoding ascii (Join-Path $HomeDir 'last') $n
   $saved = $env:CLAUDE_CONFIG_DIR, $env:CLAUDE_ACCOUNTS_HOME, $env:CLAUDE_ACCOUNT
   $env:CLAUDE_CONFIG_DIR = Join-Path $HomeDir $n
@@ -44,7 +61,7 @@ switch ($Command) {
   }
   'list' {
     $last = Get-Content (Join-Path $HomeDir 'last') -ErrorAction SilentlyContinue
-    Get-ChildItem $HomeDir -Directory | ForEach-Object {
+    Get-ChildItem $HomeDir -Directory | Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object {
       $mark = if ($_.Name -eq $last) { '*' } else { ' ' }
       '{0} {1,-16} {2}' -f $mark, $_.Name, (Get-ProfileEmail $_.Name)
     }
@@ -66,6 +83,6 @@ while ($true) {
   $next = (Get-Content $nextFile -Raw).Trim(); Remove-Item $nextFile
   if (-not (Test-Profile $next) -or -not (Test-Path (Join-Path $HomeDir $next))) { Write-Error "cannot switch to '$next'"; exit 1 }
   $profileName = $next
-  Write-Host "── switching to $profileName $(Get-ProfileEmail $profileName) ──"
+  Write-Host "-- switching to $profileName $(Get-ProfileEmail $profileName) --"
   $extra = if (Test-Conversation $profileName) { @('--continue') } else { @() }
 }

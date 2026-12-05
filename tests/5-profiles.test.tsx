@@ -1,9 +1,9 @@
 import type { CommandInfo, On, SessionRateLimit } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-// Requirement 5: both accounts stay signed in, each in its own profile (claude-accounts), each with its own
-// conversations. The panel switches to the other profile without signing in: it leaves the profile to open next
-// and ends the session with /exit; the launcher opens that profile's own last conversation.
+// Requirement 5: both accounts stay signed in, each in its own profile (claude-accounts). The panel switches to the
+// other profile without signing in: it leaves the profile to open next and ends the session with /exit; the
+// launcher opens that profile and continues the same conversation (the profiles share their conversations).
 
 const NOW = Date.parse('2026-11-17T20:10:00')
 const at = (local: string) => new Date(Date.parse(local)).toISOString()
@@ -124,6 +124,19 @@ describe('5 · both accounts signed in, one profile each', () => {
     expect(toasts).toEqual([
       'Samy is out until 21:30 (in 1 h 20 min). Work has room: press "Switch account" and switch to it.',
     ])
+  })
+
+  test('the shared conversations folder is not taken for an account', async ($, on) => {
+    const files = machine()
+    files[`${HOME}/.shared-projects/-home-jovyan/s.jsonl`] = '{}'
+    engine(on, windows(6, 18), files)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'usage-flag', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
+
+    await ui.press({ key: 'switch' })
+    expect(await ui.find({ type: 'Button', key: 'use-0' })).toBeDefined() // work
+    expect(await ui.find({ type: 'Button', key: 'use-1' })).toBeUndefined() // nothing more
+    await ui.unmount()
   })
 
   test('"+ Add account" says how to add a profile', async ($, on) => {

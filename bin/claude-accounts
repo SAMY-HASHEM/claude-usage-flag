@@ -5,25 +5,46 @@
 #   claude-accounts [<name>]     start as <name> (default: the last one used)
 #   claude-accounts list         the profiles and who is signed in to each
 #
-# Each profile is its own Claude Code config folder (CLAUDE_CONFIG_DIR): its own login, its own conversations,
-# nothing shared. "Switch" in the usage-flag panel leaves the profile to open in <home>/next and ends the session;
-# this script then opens that profile, continuing its own last conversation in this folder.
+# Each profile is its own Claude Code config folder (CLAUDE_CONFIG_DIR) with its own login, so no switch signs
+# anything out. The conversations are shared: every profile's projects/ is a link to one folder, <home>/.shared-projects.
+# "Switch" in the usage-flag panel leaves the profile to open in <home>/next and ends the session; this script then
+# opens that profile with --continue, which picks up the conversation just left.
 set -u
 
 HOME_DIR="${CLAUDE_ACCOUNTS_HOME:-$HOME/.claude-accounts}"
+SHARED="$HOME_DIR/.shared-projects"
 PLUGIN_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
-mkdir -p "$HOME_DIR"
+mkdir -p "$HOME_DIR" "$SHARED"
 
 say() { printf '%s\n' "$*" >&2; }
 die() { say "claude-accounts: $*"; exit 1; }
-valid() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]; }
+valid() { [[ "$1" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]]; }
+
+# Makes the profile's conversations folder the shared one. A profile that kept its own (made before conversations
+# were shared) has them moved into the shared folder first: conversation files are named by unique ids, none is lost.
+share_projects() {
+  local dir="$HOME_DIR/$1/projects"
+  [ -L "$dir" ] && return 0
+  if [ -d "$dir" ]; then
+    cp -a "$dir"/. "$SHARED"/ && rm -rf "$dir" || die "could not move $dir into $SHARED"
+  fi
+  link_dir "$SHARED" "$dir" || die "could not link $dir to $SHARED"
+}
+
+# A symbolic link on Linux and macOS; under Git Bash on Windows, a junction, which needs no admin rights
+link_dir() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(cygpath -w "$2")" "$(cygpath -w "$1")" > /dev/null ;;
+    *) ln -s "$1" "$2" ;;
+  esac
+}
 
 # Claude Code keeps a folder's conversations under projects/<the folder's path, each other character a dash>
 has_conversation() {
   local key
   key="$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
-  compgen -G "$HOME_DIR/$1/projects/$key/*.jsonl" > /dev/null
+  compgen -G "$SHARED/$key/*.jsonl" > /dev/null
 }
 
 # the email a profile is signed in with, from its login record
@@ -33,6 +54,7 @@ email_of() {
 
 run() {
   local profile="$1"; shift
+  share_projects "$profile"
   printf '%s\n' "$profile" > "$HOME_DIR/last"
   CLAUDE_CONFIG_DIR="$HOME_DIR/$profile" CLAUDE_ACCOUNTS_HOME="$HOME_DIR" CLAUDE_ACCOUNT="$profile" \
     "$CLAUDE_BIN" --plugin-dir "$PLUGIN_DIR" "$@"
@@ -40,7 +62,7 @@ run() {
 
 case "${1:-}" in
   -h|--help)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
   add)
@@ -85,5 +107,5 @@ while :; do
   profile="$next"
   say "── switching to $profile $(email_of "$profile") ──"
   args=()
-  has_conversation "$profile" && args=(--continue)   # that account's own last conversation here
+  has_conversation "$profile" && args=(--continue)   # the conversation just left, now on this account
 done

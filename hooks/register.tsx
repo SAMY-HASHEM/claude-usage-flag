@@ -20,6 +20,7 @@ const known = atom({ plugin: 'usage-flag', key: 'known' } as const, [] as Known[
 const awaiting = atom({ plugin: 'usage-flag', key: 'awaiting' } as const, '')
 const panel = atom({ plugin: 'usage-flag', key: 'panel' } as const, false)
 const profiles = atom({ plugin: 'usage-flag', key: 'profiles' } as const, { home: '', current: '' })
+const paneClosed = atom({ plugin: 'usage-flag', key: 'paneClosed' } as const, false)
 
 /** Where the remembered accounts persist across sessions, in the plugin's own store. */
 const STORE_KEY = 'accounts'
@@ -284,82 +285,138 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const windows = await read($, limits)
-    const who = await read($, account)
-    // no account and no usage (an API key, a cloud provider): nothing to show
-    if (!windows.length && !who) return next(e)
-    // a signed-in account always shows, its usage once an answer has reported it
-    const pending = !windows.length
-    const clock = (await read($, now)) || (await $.clock.now())
-    const remembered = await read($, known)
-    const prof = await read($, profiles)
-    const p: Profiles | null = prof.home && prof.current ? prof : null
-    const others = p ? remembered.filter(k => k.profile !== p.current) : remembered.filter(k => k.email !== who?.email)
-    const all: Account[] = who ? [who, ...others] : others
-    const open = await read($, panel)
-    const { Box, Button, Text } = $.ui.resolve(e)
-    const worst = Math.max(0, ...windows.map(w => w.percentUsed))
 
-    return (
-      <Box flexDirection="column">
-        <Box>
-          <Text color={tone(worst)} weight="bold">⚑ </Text>
-          {who ? <Text weight="bold">{`👤 ${label(who, all)}   `}</Text> : null}
-          {pending ? <Text dimColor>{'usage shows after the next answer   '}</Text> : null}
-          {windows.map(w => (
-            <Text key={w.kind}>
-              <Text color={tone(w.percentUsed)} weight="semibold" tabular>
-                {NAME[w.kind] ?? w.kind} {Math.round(w.percentUsed)} %
-              </Text>
-              <Text dimColor>
-                {w.resetsAt ? ` · ends ${endsAt(w.resetsAt, clock)} (in ${left(w.resetsAt, clock)})` : ''}
-                {'   '}
-              </Text>
-            </Text>
-          ))}
-          <Button key="switch" label={open ? 'Close' : 'Switch account'}
-            onPress={() => update($, panel, o => !o)} />
-        </Box>
-        {open ? (
-          // the accounts panel: every account with its full email and its usage, then a line to add one
-          <Box flexDirection="column">
-            {who ? (
-              <Box key="current">
-                <Text color="success" weight="bold">{'● '}</Text>
-                <Text weight="bold">{`${label(who, all)}  `}</Text>
-                <Text>{`${who.email ?? ''}  `}</Text>
-                <Text>{pending ? 'usage shows after the next answer' : usageOf(windows, clock)}</Text>
-                <Text dimColor>{'  · signed in'}</Text>
-              </Box>
-            ) : null}
-            {others.map((k, i) => (
-              <Box key={k.profile ?? k.email}>
-                <Text>{'○ '}</Text>
-                <Text weight="bold">{`${label(k, all)}  `}</Text>
-                <Text>{`${k.email ?? ''}  `}</Text>
-                <Text>{`${usageOf(k.limits, clock) || 'no usage yet'}  `}</Text>
-                {k.seenAt ? <Text dimColor>{`· ${seen(k, clock)}   `}</Text> : null}
-                {p ? (
-                  // its own profile, signed in already: switch to it
-                  <Button key={`use-${i}`} label="Switch"
-                    onPress={() => switchTo($, p, k, label(k, all))} />
-                ) : (
-                  <Button key={`use-${i}`} label="Sign in"
-                    onPress={() => signIn($, `Sign in as ${k.email ?? label(k, all)}`)} />
-                )}
-              </Box>
-            ))}
-            <Button key="add" label="+ Add account"
-              onPress={() => p
-                ? (update($, panel, () => false),
-                  $.ui.toast('To add an account, run in a terminal: claude-accounts add <name>'))
-                : signIn($, 'Sign in with the account to add')} />
-          </Box>
-        ) : (
-          others.map(k => <Text key={k.email} dimColor>{otherLine(k, all, clock)}</Text>)
-        )}
-      </Box>
-    )
+  // Fullscreen (/tui fullscreen): the flag is a panel docked beside the chat, always in view. Elsewhere, or while
+  // the panel cannot dock (a narrow terminal) or was closed by hand, it is the band above the prompt.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.viewport?.isFullscreen === true && !(await read($, paneClosed))) {
+      const panes = await $.ui.panes().catch(() => [] as readonly { id: string; isPlaced: boolean }[])
+      if (panes.some(p => p.id === PANE && p.isPlaced)) return next(e) // docked: shown there, not twice
+      if (!panes.some(p => p.id === PANE)) {
+        void $.ui.open({ id: PANE, title: 'Usage', columns: PANE_COLUMNS }).catch(() => undefined)
+      }
+    }
+    return (await draw($, e, 'band')) ?? next(e)
   })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return (await draw($, e, 'column')) ?? <Text dimColor>No Claude subscription usage in this session.</Text>
+  })
+
+  // closed by hand: it stays closed this session, and the band above the prompt comes back
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE && e.origin.kind === 'person') await update($, paneClosed, () => true)
+    return next(e)
+  })
+}
+
+/** The docked panel's id, and the width it asks for. */
+const PANE = 'usage'
+const PANE_COLUMNS = 40
+
+/**
+ * Draws the flag: `band`, one line above the prompt with the other accounts under it; `column`, the same stacked
+ * for the panel beside the chat. Null when there is nothing to show (an API key, a cloud provider).
+ */
+async function draw($: EngineInterface, e: any, layout: 'band' | 'column') {
+  const windows = await read($, limits)
+  const who = await read($, account)
+  if (!windows.length && !who) return null
+  // a signed-in account always shows, its usage once an answer has reported it
+  const pending = !windows.length
+  const clock = (await read($, now)) || (await $.clock.now())
+  const remembered = await read($, known)
+  const prof = await read($, profiles)
+  const p: Profiles | null = prof.home && prof.current ? prof : null
+  const others = p ? remembered.filter(k => k.profile !== p.current) : remembered.filter(k => k.email !== who?.email)
+  const all: Account[] = who ? [who, ...others] : others
+  const open = await read($, panel)
+  const { Box, Button, Text } = $.ui.resolve(e) as any
+  const worst = Math.max(0, ...windows.map(w => w.percentUsed))
+  const column = layout === 'column'
+  const gap = column ? '' : '   '
+
+  const switchButton = (
+    <Button key="switch" label={open ? 'Close' : 'Switch account'} onPress={() => update($, panel, o => !o)} />
+  )
+  const accountButton = (k: Known, i: number) => p ? (
+    // its own profile, signed in already: switch to it
+    <Button key={`use-${i}`} label="Switch" onPress={() => switchTo($, p, k, label(k, all))} />
+  ) : (
+    <Button key={`use-${i}`} label="Sign in" onPress={() => signIn($, `Sign in as ${k.email ?? label(k, all)}`)} />
+  )
+  const addButton = (
+    <Button key="add" label="+ Add account"
+      onPress={() => p
+        ? (update($, panel, () => false),
+          $.ui.toast('To add an account, run in a terminal: claude-accounts add <name>'))
+        : signIn($, 'Sign in with the account to add')} />
+  )
+
+  const head = (
+    <Box key="head" flexDirection={column ? 'column' : 'row'}>
+      <Text>
+        <Text color={tone(worst)} weight="bold">⚑ </Text>
+        {who ? <Text weight="bold">{`👤 ${label(who, all)}${gap}`}</Text> : null}
+      </Text>
+      {pending ? <Text dimColor>{`usage shows after the next answer${gap}`}</Text> : null}
+      {windows.map(w => column ? (
+        <Box key={w.kind} flexDirection="column">
+          <Text color={tone(w.percentUsed)} weight="semibold" tabular>
+            {NAME[w.kind] ?? w.kind} {Math.round(w.percentUsed)} %
+          </Text>
+          {w.resetsAt ? <Text dimColor>{`  ends ${endsAt(w.resetsAt, clock)} (in ${left(w.resetsAt, clock)})`}</Text> : null}
+        </Box>
+      ) : (
+        <Text key={w.kind}>
+          <Text color={tone(w.percentUsed)} weight="semibold" tabular>
+            {NAME[w.kind] ?? w.kind} {Math.round(w.percentUsed)} %
+          </Text>
+          <Text dimColor>
+            {w.resetsAt ? ` · ends ${endsAt(w.resetsAt, clock)} (in ${left(w.resetsAt, clock)})` : ''}
+            {gap}
+          </Text>
+        </Text>
+      ))}
+      {switchButton}
+    </Box>
+  )
+
+  // the accounts panel: every account with its full email and its usage, then a line to add one
+  const accounts = (
+    <Box key="accounts" flexDirection="column">
+      {who ? (
+        <Box key="current" flexDirection={column ? 'column' : 'row'}>
+          <Text>
+            <Text color="success" weight="bold">{'● '}</Text>
+            <Text weight="bold">{`${label(who, all)}  `}</Text>
+          </Text>
+          <Text>{`${who.email ?? ''}  `}</Text>
+          <Text>{pending ? 'usage shows after the next answer' : usageOf(windows, clock)}</Text>
+          <Text dimColor>{column ? 'signed in' : '  · signed in'}</Text>
+        </Box>
+      ) : null}
+      {others.map((k, i) => (
+        <Box key={k.profile ?? k.email} flexDirection={column ? 'column' : 'row'}>
+          <Text>
+            <Text>{'○ '}</Text>
+            <Text weight="bold">{`${label(k, all)}  `}</Text>
+          </Text>
+          <Text>{`${k.email ?? ''}  `}</Text>
+          <Text>{`${usageOf(k.limits, clock) || 'no usage yet'}  `}</Text>
+          {k.seenAt ? <Text dimColor>{column ? seen(k, clock) : `· ${seen(k, clock)}   `}</Text> : null}
+          {accountButton(k, i)}
+        </Box>
+      ))}
+      {addButton}
+    </Box>
+  )
+
+  return (
+    <Box flexDirection="column">
+      {head}
+      {open ? accounts : others.map(k => <Text key={k.profile ?? k.email} dimColor>{otherLine(k, all, clock)}</Text>)}
+    </Box>
+  )
 }

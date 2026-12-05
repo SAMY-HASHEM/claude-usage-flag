@@ -32,6 +32,8 @@ declare module 'claude-code' {
       panel: boolean
       /** Under `claude-accounts`: the profiles folder and this session's profile; both '' otherwise. */
       profiles: { home: string; current: string }
+      /** Whether the person closed the docked usage panel by hand this session (the band shows instead). */
+      paneClosed: boolean
     }
   }
 }
